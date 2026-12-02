@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { DatabaseBackup, Download, Eraser, HeartPulse, Siren, Upload } from 'lucide-react';
+import { BellRing, DatabaseBackup, Download, Eraser, HeartPulse, Siren, Upload } from 'lucide-react';
 import { request } from './api';
 
 type Cfg = { retention_days: number; max_executions: number; executions_stored: number };
@@ -44,6 +44,77 @@ function HealthAlertsCard({ canTune, notify }: { canTune: boolean; notify: (msg:
       <HeartPulse size={22} /><h2>Health alerts</h2>
       <p>When a workflow turns failing, fails much more than its usual week, or runs much slower, the error workflow runs once with {'{{health.status}}'}, {'{{health.was}}'} and {'{{health.reason}}'} as well as the usual details. It does not repeat while the state stays the same. Nothing is sent unless an error workflow is set above or on the workflow itself.</p>
       <label className="check-row"><input style={{ width: 'auto' }} type="checkbox" aria-label="Alert when a workflow's health changes" checked={!!on} disabled={!canTune || on === null} onChange={e => void toggle(e.target.checked)} /> Alert when a workflow's health changes</label>
+    </div>
+  );
+}
+
+type ApprovalReminderConfig = { enabled: boolean; topic: string; server: string; credential: string; last_status: string | null; last_attempt_at: string | null };
+type ReminderCredential = { name: string; project_id: string | null; kind: string };
+
+function ApprovalRemindersCard({ canTune, notify }: { canTune: boolean; notify: (msg: string, kind?: 'ok' | 'error') => void }) {
+  const [config, setConfig] = useState<ApprovalReminderConfig | null>(null);
+  const [credentials, setCredentials] = useState<ReminderCredential[]>([]);
+  const [enabled, setEnabled] = useState(false);
+  const [topic, setTopic] = useState('');
+  const [server, setServer] = useState('https://ntfy.sh');
+  const [credential, setCredential] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    Promise.all([
+      request<ApprovalReminderConfig>('/api/settings/approval-reminders'),
+      request<ReminderCredential[]>('/api/credentials'),
+    ]).then(([saved, available]) => {
+      setConfig(saved); setEnabled(saved.enabled); setTopic(saved.topic); setServer(saved.server); setCredential(saved.credential);
+      setCredentials(available.filter(c => c.project_id === null && c.kind === 'secret'));
+    }).catch(e => notify((e as Error).message, 'error'));
+  }, [notify]);
+
+  const save = async (): Promise<boolean> => {
+    setBusy(true);
+    try {
+      const saved = await request<ApprovalReminderConfig>('/api/settings/approval-reminders', {
+        method: 'PUT', body: JSON.stringify({ enabled, topic, server, credential }),
+      });
+      setConfig(saved); notify('Approval reminders saved'); return true;
+    } catch (e) { notify((e as Error).message, 'error'); return false; }
+    finally { setBusy(false); }
+  };
+
+  const sendTest = async () => {
+    if (!await save()) return;
+    setBusy(true);
+    try { await request('/api/settings/approval-reminders/test', { method: 'POST' }); notify('Test notification sent'); }
+    catch (e) { notify((e as Error).message, 'error'); }
+    finally { setBusy(false); }
+  };
+
+  const lastStatus = config?.last_status
+    ? `Last reminder attempt: ${config.last_status}${config.last_attempt_at ? ` (${new Date(config.last_attempt_at).toLocaleString()})` : ''}.`
+    : 'No reminder has been sent yet.';
+
+  return (
+    <div className="panel settings-card wide" data-testid="approval-reminders-card">
+      <BellRing size={22} /><h2>Approval reminders</h2>
+      <p>Send one ntfy push when an approval enters its final hour. The message includes the workflow name, a short run ID and expiry time, but no run data or approval links. A failed or interrupted delivery is not automatically retried, to avoid duplicate pushes.</p>
+      <label className="check-row"><input style={{ width: 'auto' }} type="checkbox" checked={enabled} disabled={!canTune || !config || busy} onChange={e => setEnabled(e.target.checked)} /> Send push reminders for pending approvals</label>
+      {canTune ? <>
+        <label>ntfy topic<input value={topic} onChange={e => setTopic(e.target.value)} placeholder="a-long-random-topic-name" disabled={!config || busy} maxLength={64} /></label>
+        <label>ntfy server<input value={server} onChange={e => setServer(e.target.value)} placeholder="https://ntfy.sh" disabled={!config || busy} maxLength={200} /></label>
+        <label>Shared ntfy bearer-token credential
+          <select value={credential} onChange={e => setCredential(e.target.value)} disabled={!config || busy}>
+            <option value="">None (public topic)</option>
+            {credential && !credentials.some(c => c.name === credential) && <option value={credential}>{credential} (unavailable)</option>}
+            {credentials.map(c => <option key={c.name} value={c.name}>{c.name}</option>)}
+          </select>
+        </label>
+        <span className="hint">Only shared credentials are available here. Without a token, anyone who knows the topic can read its notifications; use a long random topic name.</span>
+        <div className="backup-actions">
+          <button className="ghost" type="button" disabled={!config || busy} onClick={() => void save()}>Save reminder settings</button>
+          <button className="ghost" type="button" disabled={!config || busy || !topic.trim()} onClick={() => void sendTest()}>Save and send test</button>
+        </div>
+      </> : <p className="hint">Only an owner or admin can view or configure the notification destination.</p>}
+      <span data-testid="approval-reminder-status">{lastStatus}</span>
     </div>
   );
 }
@@ -110,6 +181,7 @@ export function DataSettings({ role, notify, onChanged }: Props) {
       </div>
       <ErrorWorkflowCard canTune={canTune} notify={notify} />
       <HealthAlertsCard canTune={canTune} notify={notify} />
+      <ApprovalRemindersCard canTune={canTune} notify={notify} />
       <div className="panel settings-card wide" data-testid="backup-card">
         <DatabaseBackup size={22} /><h2>Backup and restore</h2>
         <p>Download your workflows, or a full copy of the database.</p>

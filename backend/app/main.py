@@ -71,14 +71,16 @@ log = logging.getLogger("flowpilot")
 
 
 _scheduler_thread: threading.Thread | None = None
+_scheduler_last_success: str | None = None
 
 
 @asynccontextmanager
 async def lifespan(_app):
-    global _scheduler_thread
+    global _scheduler_thread, _scheduler_last_success
     stop = threading.Event()
     recover_waits()
     if SCHEDULER_ENABLED:
+        _scheduler_last_success = None
         _scheduler_thread = threading.Thread(target=scheduler_loop, args=(stop,), daemon=True, name="flowpilot-scheduler")
         _scheduler_thread.start()
     yield
@@ -165,7 +167,10 @@ def initialize():
             if first: db.execute("UPDATE users SET role='owner' WHERE id=?", (first["id"],))
         db.execute("CREATE TABLE IF NOT EXISTS workflow_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, workflow_id TEXT NOT NULL, saved_at TEXT NOT NULL, saved_by TEXT, name TEXT NOT NULL, definition TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS waits (id TEXT PRIMARY KEY, execution_id TEXT NOT NULL, workflow_id TEXT NOT NULL, node_id TEXT NOT NULL, value TEXT NOT NULL, resume_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL)")
-        if "kind" not in {r["name"] for r in db.execute("PRAGMA table_info(waits)")}: db.execute("ALTER TABLE waits ADD COLUMN kind TEXT NOT NULL DEFAULT 'timer'")
+        wait_cols = {r["name"] for r in db.execute("PRAGMA table_info(waits)")}
+        if "kind" not in wait_cols: db.execute("ALTER TABLE waits ADD COLUMN kind TEXT NOT NULL DEFAULT 'timer'")
+        if "reminder_sent_at" not in wait_cols: db.execute("ALTER TABLE waits ADD COLUMN reminder_sent_at TEXT")
+        if "reminder_status" not in wait_cols: db.execute("ALTER TABLE waits ADD COLUMN reminder_status TEXT")
         db.execute("CREATE TABLE IF NOT EXISTS oauth_pending (state TEXT PRIMARY KEY, payload_enc TEXT NOT NULL, created_at REAL NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS data_rows (id INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL)")
@@ -179,6 +184,7 @@ def initialize():
         db.execute("CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, username TEXT, role TEXT, method TEXT NOT NULL, path TEXT NOT NULL, status INTEGER NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued', created_at TEXT NOT NULL, claimed_by TEXT, claimed_at TEXT, finished_at TEXT, execution_id TEXT, response TEXT, error TEXT)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status, created_at)")
+        db.execute("CREATE TABLE IF NOT EXISTS worker_heartbeats (worker_id TEXT PRIMARY KEY, last_seen TEXT NOT NULL, status TEXT NOT NULL, last_error TEXT)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_versions_wf ON workflow_versions (workflow_id, id)")
         db.execute("CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)")
         if not db.execute("SELECT id FROM workflows LIMIT 1").fetchone():
@@ -3862,9 +3868,48 @@ def wait_for_job(job_id: str, seconds: float = WEBHOOK_WAIT_SECONDS) -> dict | N
 
 @app.get("/api/queue")
 def queue_stats():
+    current = datetime.now(timezone.utc)
+    stale_before = (current - timedelta(seconds=20)).isoformat()
     with conn() as db:
         counts = {r["status"]: r["c"] for r in db.execute("SELECT status, COUNT(*) c FROM jobs GROUP BY status").fetchall()}
-    return {"mode": "queue" if queue_mode() else "inline", "queued": counts.get("queued", 0), "running": counts.get("running", 0), "failed": counts.get("failed", 0), "done": counts.get("done", 0)}
+        workers = db.execute("SELECT last_seen, status, last_error FROM worker_heartbeats ORDER BY last_seen DESC").fetchall()
+    active = [w for w in workers if w["status"] == "running" and w["last_seen"] >= stale_before]
+    latest = workers[0] if workers else None
+    if not queue_mode():
+        worker_status = "not_required"
+    elif any(w["last_error"] for w in active):
+        worker_status = "degraded"
+    elif active:
+        worker_status = "healthy"
+    else:
+        worker_status = "unavailable"
+    scheduler_last = _scheduler_last_success
+    scheduler_age = (current - datetime.fromisoformat(scheduler_last)).total_seconds() if scheduler_last else None
+    scheduler_status = (
+        "off" if not SCHEDULER_ENABLED else
+        "starting" if scheduler_age is None else
+        "healthy" if scheduler_age <= SCHEDULER_TICK_SECONDS * 3 else
+        "stale"
+    )
+    return {
+        "mode": "queue" if queue_mode() else "inline",
+        "queued": counts.get("queued", 0), "running": counts.get("running", 0),
+        "failed": counts.get("failed", 0), "done": counts.get("done", 0),
+        "scheduler": {"status": scheduler_status, "last_checked": scheduler_last},
+        "worker": {
+            "status": worker_status, "active": len(active),
+            "last_checked": latest["last_seen"] if latest else None,
+        },
+    }
+
+
+def record_worker_heartbeat(worker_id: str, error: str | None = None, running: bool = True) -> None:
+    with conn() as db:
+        db.execute(
+            "INSERT INTO worker_heartbeats (worker_id,last_seen,status,last_error) VALUES (?,?,?,?) "
+            "ON CONFLICT(worker_id) DO UPDATE SET last_seen=excluded.last_seen,status=excluded.status,last_error=excluded.last_error",
+            (worker_id, now(), "running" if running else "stopped", error[:300] if error else None),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -4936,6 +4981,9 @@ def deliver_response(exec_id: str, decision: str, body: Any) -> bool:
     if not ex:
         with conn() as db: db.execute("UPDATE waits SET status='done' WHERE id=?", (w["id"],))
         return False
+    if datetime.fromisoformat(w["resume_at"]) <= datetime.now(timezone.utc):
+        finish_wait(w, ex)
+        return False
     finish_wait(w, ex, {"decision": decision, "body": body})
     return True
 
@@ -5271,13 +5319,16 @@ def scheduler_tick(at: datetime | None = None) -> int:
 
 
 def scheduler_loop(stop: threading.Event) -> None:
+    global _scheduler_last_success, _last_prune
     while not stop.wait(SCHEDULER_TICK_SECONDS):
-        try: scheduler_tick()
-        except Exception: log.exception("Scheduler tick failed")
-        if not queue_mode():  # in queue mode the workers resume waiting runs
-            try: resume_due_waits()
-            except Exception: log.exception("Resuming waits failed")
-        global _last_prune
+        try:
+            scheduler_tick()
+            if not queue_mode():  # in queue mode the workers resume waiting runs
+                resume_due_waits()
+            send_due_approval_reminders()
+            _scheduler_last_success = now()
+        except Exception:
+            log.exception("Scheduler maintenance failed")
         if time.time() - _last_prune > 3600:
             _last_prune = time.time()
             try: prune_executions()
@@ -6205,6 +6256,135 @@ def check_health_alert(doc: dict, exec_id: str) -> None:
         logging.getLogger("flowpilot").exception("health alert failed")
 
 
+class ApprovalRemindersIn(BaseModel):
+    enabled: bool
+    topic: str = Field(default="", max_length=64)
+    server: str = Field(default="https://ntfy.sh", max_length=200)
+    credential: str = Field(default="", max_length=40)
+
+
+def approval_reminder_values() -> dict:
+    keys = ("approval_reminders_enabled", "approval_reminders_topic", "approval_reminders_server", "approval_reminders_credential")
+    with conn() as db:
+        rows = db.execute("SELECT key, value FROM settings WHERE key IN (?,?,?,?)", keys).fetchall()
+    values = {r["key"]: r["value"] for r in rows}
+    return {
+        "enabled": values.get("approval_reminders_enabled") == "1",
+        "topic": values.get("approval_reminders_topic", ""),
+        "server": values.get("approval_reminders_server", "https://ntfy.sh"),
+        "credential": values.get("approval_reminders_credential", ""),
+    }
+
+
+def approval_reminder_settings() -> dict:
+    cfg = approval_reminder_values()
+    with conn() as db:
+        last = db.execute("SELECT reminder_status, reminder_sent_at FROM waits WHERE reminder_status IS NOT NULL ORDER BY reminder_sent_at DESC LIMIT 1").fetchone()
+    return {
+        **cfg,
+        "last_status": last["reminder_status"] if last else None,
+        "last_attempt_at": last["reminder_sent_at"] if last else None,
+    }
+
+
+def approval_reminder_channel(cfg: dict, require_topic: bool = True) -> tuple[str, str, str]:
+    topic = str(cfg.get("topic") or "").strip()
+    if require_topic and not topic: raise ValueError("Choose an ntfy topic")
+    if topic and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", topic): raise ValueError("Topic uses letters, numbers, - and _ only")
+    server = str(cfg.get("server") or "https://ntfy.sh").strip().rstrip("/")
+    checked = safe_url(server)
+    parsed = urlparse(checked)
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError("The ntfy server must be its HTTPS address, without a path")
+    credential = str(cfg.get("credential") or "").strip()
+    secret = ""
+    if credential:
+        secret = load_secrets(None).get(credential) or ""
+        if not secret: raise ValueError(f"Shared credential {credential!r} is missing or cannot be decrypted")
+        if oauth_config(secret): raise ValueError("Choose a shared secret credential, not an OAuth connection")
+    return topic, checked.rstrip("/"), secret
+
+
+@app.get("/api/settings/approval-reminders")
+def read_approval_reminders(request: Request):
+    cfg = approval_reminder_settings()
+    if not sees_everything(getattr(request.state, "actor", None)):
+        cfg.update(topic="", server="", credential="")
+    return cfg
+
+
+@app.put("/api/settings/approval-reminders")
+def write_approval_reminders(body: ApprovalRemindersIn):
+    cfg = body.model_dump()
+    cfg.update(topic=body.topic.strip(), server=body.server.strip() or "https://ntfy.sh", credential=body.credential.strip())
+    if body.enabled or cfg["topic"] or cfg["credential"]:
+        try: approval_reminder_channel(cfg, require_topic=body.enabled)
+        except ValueError as exc: raise HTTPException(400, str(exc))
+    with conn() as db:
+        for key, value in (
+            ("approval_reminders_enabled", "1" if body.enabled else "0"),
+            ("approval_reminders_topic", cfg["topic"]),
+            ("approval_reminders_server", cfg["server"]),
+            ("approval_reminders_credential", cfg["credential"]),
+        ):
+            db.execute("INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+    return approval_reminder_settings()
+
+
+@app.post("/api/settings/approval-reminders/test")
+def test_approval_reminders():
+    cfg = approval_reminder_settings()
+    try:
+        topic, server, secret = approval_reminder_channel(cfg)
+        app_ntfy("publish", secret, {"topic": topic, "server": server, "title": "FlowPilot test", "priority": "3", "message": "Approval reminder notifications are configured."})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"Could not send the ntfy test notification ({type(exc).__name__})")
+    return {"sent": True}
+
+
+def send_due_approval_reminders() -> int:
+    """Send one ntfy reminder for each approval entering its final hour. Attempts are claimed before sending to prevent duplicates."""
+    cfg = approval_reminder_values()
+    if not cfg["enabled"]: return 0
+    current = datetime.now(timezone.utc)
+    start, end = current.isoformat(), (current + timedelta(hours=1)).isoformat()
+    with conn() as db:
+        due = db.execute(
+            "SELECT w.id, w.execution_id, w.workflow_id, w.resume_at, f.name "
+            "FROM waits w LEFT JOIN workflows f ON f.id=w.workflow_id "
+            "WHERE w.kind='callback' AND w.status='pending' AND w.reminder_sent_at IS NULL "
+            "AND w.resume_at > ? AND w.resume_at <= ? ORDER BY w.resume_at LIMIT 20",
+            (start, end),
+        ).fetchall()
+        claimed = []
+        for wait in due:
+            if db.execute(
+                "UPDATE waits SET reminder_sent_at=?, reminder_status='sending' WHERE id=? AND status='pending' AND reminder_sent_at IS NULL",
+                (start, wait["id"]),
+            ).rowcount:
+                claimed.append(dict(wait))
+    if not claimed: return 0
+    try:
+        topic, server, secret = approval_reminder_channel(cfg)
+        lines = []
+        for wait in claimed:
+            name = re.sub(r"\s+", " ", str(wait["name"] or "(deleted)"))[:120]
+            expires = datetime.fromisoformat(wait["resume_at"]).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            lines.append(f"- {name} (run {wait['execution_id'][:8]}) expires {expires}")
+        title = "Approval expiring soon" if len(lines) == 1 else f"{len(lines)} approvals expiring soon"
+        app_ntfy("publish", secret, {"topic": topic, "server": server, "title": title, "priority": "4", "message": "Pending approvals:\n" + "\n".join(lines)})
+    except (ValueError, httpx.HTTPError) as exc:
+        with conn() as db:
+            for wait in claimed: db.execute("UPDATE waits SET reminder_status='failed' WHERE id=?", (wait["id"],))
+        log.error("Approval reminder delivery failed for %s run(s): %s", len(claimed), exc)
+        return 0
+    with conn() as db:
+        for wait in claimed: db.execute("UPDATE waits SET reminder_status='sent' WHERE id=?", (wait["id"],))
+    return len(claimed)
+
+
 @app.get("/api/attention")
 def needs_attention(request: Request):
     """What needs a person right now, for the bell in the top bar: runs waiting for an approval, and workflows that are failing or slower than usual.
@@ -6217,8 +6397,10 @@ def needs_attention(request: Request):
     items = []
     for w in waits:
         if visible is not None and w["workflow_id"] not in visible: continue
+        remaining = max(0, int((datetime.fromisoformat(w["resume_at"]) - datetime.now(timezone.utc)).total_seconds()))
         items.append({"kind": "approval", "workflow_id": w["workflow_id"], "name": names.get(w["workflow_id"], "(deleted)"), "execution_id": w["execution_id"],
-                      "since": w["created_at"], "expires_at": w["resume_at"], "message": "Waiting for someone to approve or reject"})
+                      "since": w["created_at"], "expires_at": w["resume_at"], "expires_in_seconds": remaining,
+                      "expiring_soon": remaining <= 3600, "message": "Waiting for someone to approve or reject"})
     order = {"failing": 0, "worse": 1, "slower": 2}
     for h in sorted((h for h in workflow_health(request)["workflows"] if h["status"] in order), key=lambda h: (order[h["status"]], h["name"])):
         items.append({"kind": "health", "workflow_id": h["workflow_id"], "name": h["name"], "status": h["status"], "message": h["reason"]})

@@ -6,12 +6,18 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import main
-from conftest import edge, make_flow, node
+from conftest import FakeResponse, edge, make_flow, node
 
 
 @pytest.fixture(autouse=True)
 def _clean(clean_state):
+    with main.conn() as db:
+        db.execute("DELETE FROM settings WHERE key LIKE 'approval_reminders_%'")
+        db.execute("DELETE FROM users WHERE username LIKE 'reminder-viewer-%'")
     yield
+    with main.conn() as db:
+        db.execute("DELETE FROM settings WHERE key LIKE 'approval_reminders_%'")
+        db.execute("DELETE FROM users WHERE username LIKE 'reminder-viewer-%'")
 
 
 def approval_flow(client, **cfg):
@@ -133,6 +139,83 @@ def test_timeout_can_continue_with_a_timeout_decision(client, anon):
     done = get_run(client, run["id"])
     assert done["status"] == "success" and done["output"] == "Not approved (timeout)"
     assert anon.get(approve).status_code == 409  # too late
+
+
+def test_a_late_approval_link_cannot_beat_timeout_maintenance(client, anon):
+    wid, run, approve, reject = start(client, on_timeout="continue")
+    with main.conn() as db:
+        db.execute("UPDATE waits SET resume_at=? WHERE execution_id=?", ((datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(), run["id"]))
+    assert anon.get(approve).status_code == 409
+    done = get_run(client, run["id"])
+    assert done["status"] == "success" and done["output"] == "Not approved (timeout)"
+
+
+def test_approval_reminder_is_sent_once_per_wait(client, fake_http):
+    client.put("/api/credentials/NTFY_TOKEN", json={"value": "tk_approval_reminder_secret"})
+    saved = client.put("/api/settings/approval-reminders", json={
+        "enabled": True, "topic": "flowpilot-private-alerts", "server": "https://ntfy.sh", "credential": "NTFY_TOKEN",
+    })
+    assert saved.status_code == 200 and saved.json()["enabled"]
+    _, run, _, _ = start(client)
+    with main.conn() as db:
+        db.execute("UPDATE waits SET resume_at=? WHERE execution_id=?", ((datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(), run["id"]))
+    assert main.send_due_approval_reminders() == 1
+    assert main.send_due_approval_reminders() == 0
+    assert len(fake_http.calls) == 1
+    call = fake_http.calls[0]
+    assert call["url"] == "https://ntfy.sh/flowpilot-private-alerts"
+    assert call["headers"]["Authorization"] == "Bearer tk_approval_reminder_secret"
+    assert b"expires" in call["content"] and b"/api/resume/" not in call["content"]
+    assert client.get("/api/settings/approval-reminders").json()["last_status"] == "sent"
+
+
+def test_approval_reminder_test_push_uses_saved_ntfy_settings(client, fake_http):
+    client.put("/api/settings/approval-reminders", json={
+        "enabled": False, "topic": "flowpilot-private-alerts", "server": "https://ntfy.sh", "credential": "",
+    })
+    response = client.post("/api/settings/approval-reminders/test")
+    assert response.status_code == 200 and response.json() == {"sent": True}
+    assert len(fake_http.calls) == 1 and fake_http.calls[0]["content"] == b"Approval reminder notifications are configured."
+
+
+def test_approval_reminder_destination_is_hidden_from_viewers(client, fake_http):
+    client.put("/api/settings/approval-reminders", json={
+        "enabled": True, "topic": "private-topic-name", "server": "https://ntfy.sh", "credential": "",
+    })
+    client.post("/api/users", json={"username": "reminder-viewer-test", "password": "long-enough-pw", "role": "viewer"})
+    viewer = TestClient(main.app)
+    assert viewer.post("/api/auth/login", json={"username": "reminder-viewer-test", "password": "long-enough-pw"}).status_code == 200
+    config = viewer.get("/api/settings/approval-reminders").json()
+    assert config["enabled"] and config["topic"] == "" and config["server"] == "" and config["credential"] == ""
+    assert viewer.put("/api/settings/approval-reminders", json={"enabled": False}).status_code == 403
+
+
+def test_invalid_approval_reminder_topic_is_rejected(client):
+    response = client.put("/api/settings/approval-reminders", json={
+        "enabled": True, "topic": "topic/with/path", "server": "https://ntfy.sh", "credential": "",
+    })
+    assert response.status_code == 400
+
+
+def test_failed_approval_reminder_is_recorded_and_not_retried(client, fake_http):
+    fake_http.reply["response"] = FakeResponse(status=503)
+    client.put("/api/settings/approval-reminders", json={
+        "enabled": True, "topic": "flowpilot-alerts", "server": "https://ntfy.sh", "credential": "",
+    })
+    _, run, _, _ = start(client)
+    with main.conn() as db:
+        db.execute("UPDATE waits SET resume_at=? WHERE execution_id=?", ((datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(), run["id"]))
+    assert main.send_due_approval_reminders() == 0
+    assert main.send_due_approval_reminders() == 0
+    assert len(fake_http.calls) == 1
+    assert client.get("/api/settings/approval-reminders").json()["last_status"] == "failed"
+
+
+def test_approval_reminders_are_disabled_by_default(client, fake_http):
+    _, run, _, _ = start(client)
+    with main.conn() as db:
+        db.execute("UPDATE waits SET resume_at=? WHERE execution_id=?", ((datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(), run["id"]))
+    assert main.send_due_approval_reminders() == 0 and not fake_http.calls
 
 
 def test_timeout_can_fail_the_run(client):

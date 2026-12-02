@@ -22,6 +22,7 @@ def _clean(clean_state, monkeypatch):
     with main.conn() as db:
         db.execute("DELETE FROM jobs")
         db.execute("DELETE FROM waits")
+        db.execute("DELETE FROM worker_heartbeats")
 
 
 def hook(client, extra=None, template="got {{body.n}}"):
@@ -59,6 +60,8 @@ def test_a_worker_runs_the_job_and_records_the_execution(client, anon):
     assert len(run) == 1 and run[0]["trigger"] == "webhook" and run[0]["output"] == "got 7"
     job = jobs()[0]
     assert job["status"] == "done" and job["execution_id"] == run[0]["id"]
+    with main.conn() as db:
+        assert db.execute("SELECT status FROM worker_heartbeats").fetchone()["status"] == "stopped"
 
 
 def test_inline_mode_is_unchanged(client, anon, monkeypatch):
@@ -220,11 +223,45 @@ def test_waiting_runs_are_resumed_by_workers_in_queue_mode(client):
 
 # ---------------------------------------------------------------- stats and housekeeping
 def test_queue_stats_endpoint(client, anon):
-    assert client.get("/api/queue").json() == {"mode": "queue", "queued": 0, "running": 0, "failed": 0, "done": 0}
+    initial = client.get("/api/queue").json()
+    assert initial == {
+        "mode": "queue", "queued": 0, "running": 0, "failed": 0, "done": 0,
+        "scheduler": {"status": "off", "last_checked": None},
+        "worker": {"status": "unavailable", "active": 0, "last_checked": None},
+    }
     _, token = hook(client)
     anon.post(f"/api/hooks/{token}", json={})
     assert client.get("/api/queue").json()["queued"] == 1
     assert anon.get("/api/queue").status_code == 401
+
+
+def test_queue_status_reports_a_live_worker_without_exposing_its_id(client):
+    main.record_worker_heartbeat("private-host-123")
+    status = client.get("/api/queue").json()["worker"]
+    assert status["status"] == "healthy" and status["active"] == 1 and status["last_checked"]
+    assert "private-host-123" not in str(status)
+
+
+def test_queue_status_marks_old_worker_heartbeats_unavailable(client):
+    main.record_worker_heartbeat("stale-worker")
+    with main.conn() as db:
+        db.execute("UPDATE worker_heartbeats SET last_seen=? WHERE worker_id='stale-worker'", ((datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),))
+    status = client.get("/api/queue").json()["worker"]
+    assert status["status"] == "unavailable" and status["active"] == 0
+
+
+def test_stopped_worker_is_not_reported_as_active(client):
+    main.record_worker_heartbeat("short-lived", running=False)
+    status = client.get("/api/queue").json()["worker"]
+    assert status["status"] == "unavailable" and status["active"] == 0
+
+
+def test_queue_status_reports_scheduler_progress(client, monkeypatch):
+    monkeypatch.setattr(main, "SCHEDULER_ENABLED", True)
+    monkeypatch.setattr(main, "_scheduler_last_success", main.now())
+    assert client.get("/api/queue").json()["scheduler"]["status"] == "healthy"
+    monkeypatch.setattr(main, "_scheduler_last_success", (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat())
+    assert client.get("/api/queue").json()["scheduler"]["status"] == "stale"
 
 
 def test_old_finished_jobs_are_pruned(client):

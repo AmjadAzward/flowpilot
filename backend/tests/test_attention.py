@@ -37,14 +37,14 @@ def failing_runs(wid, count=4):
                        (str(uuid.uuid4()), wid, "failed", s.isoformat(), (s + timedelta(seconds=1)).isoformat(), "null", "[]", "boom", "manual"))
 
 
-def approval(wid, kind="callback", status="pending"):
+def approval(wid, kind="callback", status="pending", hours=1):
     eid = str(uuid.uuid4())
     now = datetime.now(timezone.utc).isoformat()
     with main.conn() as db:
         db.execute("INSERT INTO executions (id,workflow_id,status,started_at,finished_at,output,steps,error,trigger_kind) VALUES (?,?,?,?,?,?,?,?,?)",
                    (eid, wid, "waiting", now, None, "null", "[]", None, "manual"))
         db.execute("INSERT INTO waits (id,execution_id,workflow_id,node_id,value,resume_at,status,created_at,kind) VALUES (?,?,?,?,?,?,?,?,?)",
-                   (str(uuid.uuid4()), eid, wid, "w", "{}", (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(), status, now, kind))
+                   (str(uuid.uuid4()), eid, wid, "w", "{}", (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat(), status, now, kind))
     return eid
 
 
@@ -72,6 +72,14 @@ def test_a_run_waiting_for_a_response_is_listed(client):
     eid = approval(wid)
     item = attention(client)["items"][0]
     assert item["kind"] == "approval" and item["execution_id"] == eid and item["workflow_id"] == wid and item["expires_at"]
+    assert item["expiring_soon"] is True and item["expires_in_seconds"] > 0
+
+
+def test_approval_is_not_marked_expiring_until_its_last_hour(client):
+    wid = flow(client)
+    approval(wid, hours=2)
+    item = attention(client)["items"][0]
+    assert item["expiring_soon"] is False and item["expires_in_seconds"] > 3600
 
 
 def test_plain_timer_waits_and_finished_waits_are_not_listed(client):

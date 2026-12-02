@@ -36,23 +36,32 @@ def work(concurrency: int = 2, once: bool = False, poll: float = 0.5, stop: thre
             with lock: ran += 1
             slots.release()
 
-    with ThreadPoolExecutor(max_workers=concurrency) as pool:
-        while not stop.is_set():
-            if time.time() - last_maintenance > 5:
-                last_maintenance = time.time()
-                try:
-                    main.recover_jobs()
-                    main.resume_due_waits()
-                except Exception: log.exception("Maintenance failed")
-            if not slots.acquire(timeout=poll): continue
-            job = main.claim_job(worker_id)
-            if job is None:
-                slots.release()
-                if once: break
-                stop.wait(poll)
-                continue
-            pool.submit(run, job)
-        # leaving the with-block waits for running jobs to finish
+    main.record_worker_heartbeat(worker_id)
+    try:
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            while not stop.is_set():
+                if time.time() - last_maintenance > 5:
+                    last_maintenance = time.time()
+                    error = None
+                    try:
+                        main.recover_jobs()
+                        main.resume_due_waits()
+                        main.send_due_approval_reminders()
+                    except Exception as exc:
+                        error = str(exc)
+                        log.exception("Maintenance failed")
+                    main.record_worker_heartbeat(worker_id, error=error)
+                if not slots.acquire(timeout=poll): continue
+                job = main.claim_job(worker_id)
+                if job is None:
+                    slots.release()
+                    if once: break
+                    stop.wait(poll)
+                    continue
+                pool.submit(run, job)
+            # leaving the with-block waits for running jobs to finish
+    finally:
+        main.record_worker_heartbeat(worker_id, running=False)
     return ran
 
 
