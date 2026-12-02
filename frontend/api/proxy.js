@@ -1,5 +1,5 @@
-const { Readable } = require("node:stream");
-const { pipeline } = require("node:stream/promises");
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 
 const HOP_BY_HOP_HEADERS = new Set([
   "connection",
@@ -12,7 +12,9 @@ const HOP_BY_HOP_HEADERS = new Set([
   "upgrade",
 ]);
 
-async function handler(req, res) {
+export const config = { api: { bodyParser: false } };
+
+export default async function handler(req, res) {
   const configuredOrigin = process.env.FLOWPILOT_API_ORIGIN;
   if (!configuredOrigin) {
     res.statusCode = 503;
@@ -103,6 +105,3 @@ async function handler(req, res) {
     }
   }
 }
-
-handler.config = { api: { bodyParser: false } };
-module.exports = handler;
