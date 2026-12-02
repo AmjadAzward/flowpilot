@@ -241,6 +241,17 @@ The steps above are for building and developing. To simply use FlowPilot, run it
 
 The Docker image was built and run once with Docker Desktop 29.8 (WSL 2) on Windows 11: it started healthy, served the interface, created the owner, ran a workflow that wrote a Data Table row, and kept the login, workflow, table row and a saved credential after a container restart; it runs as a non-root user and `docker compose up -d --build` (with the port moved to 8100, because 8000 was in use) started it healthy and created the encryption key in the data volume with owner-only permissions. That was a manual check, not an automated test. The sign-in task has been registered on one Windows machine but not tested across a real logon. The production serving itself is tested.
 
+### Host FlowPilot with Vercel and Render
+
+FlowPilot needs a persistent process for its scheduler and a persistent disk for its database, encryption key and files. The included Vercel setup serves the frontend and proxies `/api/*`; the Render Blueprint runs the API and scheduler as one always-on Docker service with a persistent disk. This keeps workflow state and approval waits across deploys and restarts. The Render service uses SQLite and one instance by default; do not scale it horizontally or enable queue mode without configuring shared storage and workers. A paid Render instance and persistent disk are required; the free tier cannot provide this persistence and availability.
+
+1. In Render, create a Blueprint from this repository using `render.yaml`. Wait for the `flowpilot` service to become healthy and note its `https://...onrender.com` origin.
+2. In Vercel, import the same repository with its root directory set to the repository root. `vercel.json` builds `frontend/` and configures the API proxy. Add the environment variable `FLOWPILOT_API_ORIGIN` with the Render origin only (for example, `https://flowpilot.onrender.com`, with no path), then deploy.
+3. Set `FLOWPILOT_PUBLIC_URL` on the Render service to the Vercel production URL, then restart/redeploy the service. This is used to form OAuth and SSO callback URLs; register those callback URLs with each identity provider after setting it.
+4. Open the Vercel URL and create the owner account. Configure credentials and integrations in FlowPilot Settings, not in deployment files.
+
+Back up the Render disk regularly; it contains the SQLite database, encryption key and uploaded files. The Vercel proxy function is configured for a maximum duration of 300 seconds and remains subject to Vercel request-size limits, so very long synchronous UI/API requests or large uploads may time out; scheduled and approval-wait resumption run on the persistent Render service. Set `FLOWPILOT_PUBLIC_URL` to the canonical Vercel URL (including the scheme, without a trailing slash).
+
 
 ---
 

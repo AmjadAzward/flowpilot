@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: flowpilot
+    runtime: docker
+    plan: 0.5c-512mb
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    numInstances: 1
+    healthCheckPath: /api/health
+    disk:
+      name: flowpilot-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: FLOWPILOT_SERVE_UI
+        value: "0"
+      - key: FLOWPILOT_SCHEDULER
+        value: "1"
